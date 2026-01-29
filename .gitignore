@@ -1,0 +1,33 @@
+# --- Python 通用忽略 ---
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.env
+
+# --- 你的项目特定忽略 (大文件) ---
+# 忽略数据文件夹
+my_project/data/
+data/
+references/
+# 忽略训练好的模型权重 (通常权重文件很大，GitHub限制100MB)
+ckpt/
+checkpoints/
+*.pth
+*.tar
+*.onnx
+
+# 忽略日志和结果图
+logs/
+outputs/
+*.log
+*.png
+*.jpg
+*.svg
+
+# 忽略 IDE 配置 (如果你用 VSCode/Cursor)
+.vscode/
+.idea/
