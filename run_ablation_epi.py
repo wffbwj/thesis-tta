@@ -29,6 +29,7 @@ import argparse
 import os
 import sys
 import json
+from itertools import cycle
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 from dataclasses import dataclass, asdict
@@ -668,8 +669,14 @@ def run_tta_experiment(
         ce_loss_fn = nn.CrossEntropyLoss()
         print("⚠️  配置11 (Oracle)：使用真实标签交叉熵损失进行监督适应")
 
-    if max_adapt_steps is not None:
-        print(f"⚠️  适应步数限制: 仅前 {max_adapt_steps} 步做适应，之后仅推理并统计准确率")
+    num_samples = len(test_loader.dataset)
+    # 全量适应时：更新次数 = 样本数，与 batch_size 无关，保证不同 batch_size 下公平对比
+    if max_adapt_steps is None:
+        num_adapt_steps = num_samples
+        print(f"⚠️  全量适应: 更新次数 = 样本数 = {num_adapt_steps}（与 batch_size 无关，公平对比）")
+    else:
+        num_adapt_steps = max_adapt_steps
+        print(f"⚠️  适应步数限制: 仅前 {num_adapt_steps} 步做适应，之后仅推理并统计准确率")
 
     # 统计变量
     total_samples = 0
@@ -685,70 +692,109 @@ def run_tta_experiment(
     print("开始测试时适应...")
     print("-" * 80)
 
-    for step, (samples, labels) in enumerate(test_loader, 1):
-        samples = samples.to(device)
-        labels = labels.to(device)
-
-        # 超过适应步数时仅推理，不更新模型
-        do_adapt = max_adapt_steps is None or step <= max_adapt_steps
-        if do_adapt and config.config_id == 11:
-            # 配置11 (Oracle)：监督交叉熵损失，直接反向传播
-            logits = model(samples)
-            loss = ce_loss_fn(logits, labels)
-            adapter.optimizer.zero_grad()
-            loss.backward()
-            adapter.optimizer.step()
-            stats = {
-                'loss_slr_total': 0.0,
-                'loss_consistency_total': 0.0,
-                'total_loss': loss.item(),
-                'avg_entropy': 0.0,
-                'memory_size': len(adapter.memory_bank),
-            }
-        elif do_adapt:
-            logits, stats = adapter.adapt_and_predict(samples, return_stats=True)
-        else:
-            logits = adapter.predict(samples)
-            stats = {
-                'loss_slr_total': 0.0,
-                'loss_consistency_total': 0.0,
-                'total_loss': 0.0,
-                'avg_entropy': 0.0,
-                'memory_size': len(adapter.memory_bank),
-            }
-
-        # 获取预测结果
-        predictions = logits.argmax(dim=1)
-
-        if enable_diagnostics:
-            all_preds_list.append(predictions.cpu())
-            all_labels_list.append(labels.cpu())
-            if max_adapt_steps is not None and step <= max_adapt_steps:
-                preds_after_adapt_list.append(predictions.cpu())
-                labels_after_adapt_list.append(labels.cpu())
-
-        # 更新统计
-        batch_correct = (predictions == labels).sum().item()
-        correct_predictions += batch_correct
-        total_samples += samples.size(0)
-
-        # 每100个样本记录一次
-        if step % 100 == 0 or step == len(test_loader):
-            current_acc = 100.0 * correct_predictions / total_samples
-            accuracy_history.append(current_acc)
-            loss_history.append({
-                'slr_loss': stats.get('loss_slr_total', 0.0),
-                'consistency_loss': stats.get('loss_consistency_total', 0.0),
-                'total_loss': stats.get('total_loss', 0.0),
-                'avg_entropy': stats.get('avg_entropy', 0.0),
-            })
-
+    if max_adapt_steps is None:
+        # 全量适应：先做 num_adapt_steps 次更新（循环取 batch），再做一次完整评估
+        loader_cycle = cycle(test_loader)
+        for step in range(1, num_adapt_steps + 1):
+            samples, labels = next(loader_cycle)
+            samples = samples.to(device)
+            labels = labels.to(device)
+            if config.config_id == 11:
+                logits = model(samples)
+                loss = ce_loss_fn(logits, labels)
+                adapter.optimizer.zero_grad()
+                loss.backward()
+                adapter.optimizer.step()
+                stats = {
+                    'loss_slr_total': 0.0,
+                    'loss_consistency_total': 0.0,
+                    'total_loss': loss.item(),
+                    'avg_entropy': 0.0,
+                    'memory_size': len(adapter.memory_bank),
+                }
+            else:
+                _, stats = adapter.adapt_and_predict(samples, return_stats=True)
             if step % 100 == 0:
+                loss_history.append({
+                    'slr_loss': stats.get('loss_slr_total', 0.0),
+                    'consistency_loss': stats.get('loss_consistency_total', 0.0),
+                    'total_loss': stats.get('total_loss', 0.0),
+                    'avg_entropy': stats.get('avg_entropy', 0.0),
+                })
                 memory_size = stats.get('memory_size', 0)
-                print(f"  [步骤 {step:5d}/{len(test_loader)}] "
-                      f"准确率: {current_acc:.2f}% | "
-                      f"记忆库: {memory_size:3d} | "
-                      f"总损失: {stats.get('total_loss', 0.0):.4f}")
+                print(f"  [适应步骤 {step:5d}/{num_adapt_steps}] 记忆库: {memory_size:3d} | 总损失: {stats.get('total_loss', 0.0):.4f}")
+        print("  适应完成，开始在全量测试集上评估（不更新参数）...")
+        # 评估阶段：一次完整遍历，不更新参数
+        model.eval()
+        for samples, labels in test_loader:
+            samples = samples.to(device)
+            labels = labels.to(device)
+            with torch.no_grad():
+                logits = adapter.predict(samples)
+            predictions = logits.argmax(dim=1)
+            if enable_diagnostics:
+                all_preds_list.append(predictions.cpu())
+                all_labels_list.append(labels.cpu())
+            batch_correct = (predictions == labels).sum().item()
+            correct_predictions += batch_correct
+            total_samples += samples.size(0)
+        accuracy_history.append(100.0 * correct_predictions / total_samples)
+        model.train()  # 恢复 train 以便后续可能使用
+    else:
+        # 限制步数：单遍遍历，前 max_adapt_steps 步做适应，全程累计准确率
+        for step, (samples, labels) in enumerate(test_loader, 1):
+            samples = samples.to(device)
+            labels = labels.to(device)
+            do_adapt = step <= max_adapt_steps
+            if do_adapt and config.config_id == 11:
+                logits = model(samples)
+                loss = ce_loss_fn(logits, labels)
+                adapter.optimizer.zero_grad()
+                loss.backward()
+                adapter.optimizer.step()
+                stats = {
+                    'loss_slr_total': 0.0,
+                    'loss_consistency_total': 0.0,
+                    'total_loss': loss.item(),
+                    'avg_entropy': 0.0,
+                    'memory_size': len(adapter.memory_bank),
+                }
+            elif do_adapt:
+                logits, stats = adapter.adapt_and_predict(samples, return_stats=True)
+            else:
+                logits = adapter.predict(samples)
+                stats = {
+                    'loss_slr_total': 0.0,
+                    'loss_consistency_total': 0.0,
+                    'total_loss': 0.0,
+                    'avg_entropy': 0.0,
+                    'memory_size': len(adapter.memory_bank),
+                }
+            predictions = logits.argmax(dim=1)
+            if enable_diagnostics:
+                all_preds_list.append(predictions.cpu())
+                all_labels_list.append(labels.cpu())
+                if step <= max_adapt_steps:
+                    preds_after_adapt_list.append(predictions.cpu())
+                    labels_after_adapt_list.append(labels.cpu())
+            batch_correct = (predictions == labels).sum().item()
+            correct_predictions += batch_correct
+            total_samples += samples.size(0)
+            if step % 100 == 0 or step == len(test_loader):
+                current_acc = 100.0 * correct_predictions / total_samples
+                accuracy_history.append(current_acc)
+                loss_history.append({
+                    'slr_loss': stats.get('loss_slr_total', 0.0),
+                    'consistency_loss': stats.get('loss_consistency_total', 0.0),
+                    'total_loss': stats.get('total_loss', 0.0),
+                    'avg_entropy': stats.get('avg_entropy', 0.0),
+                })
+                if step % 100 == 0:
+                    memory_size = stats.get('memory_size', 0)
+                    print(f"  [步骤 {step:5d}/{len(test_loader)}] "
+                          f"准确率: {current_acc:.2f}% | "
+                          f"记忆库: {memory_size:3d} | "
+                          f"总损失: {stats.get('total_loss', 0.0):.4f}")
 
     # 恢复原始方法（如果被修改了）
     if original_optimizer_step is not None:
@@ -805,22 +851,25 @@ def save_results(
     results: List[ExperimentResult],
     output_path: str,
     max_adapt_steps: Optional[int] = None,
+    batch_size: Optional[int] = None,
 ):
     """
     保存实验结果到JSON文件
-    
+
     参数:
         results: 实验结果列表
         output_path: 输出文件路径
         max_adapt_steps: 若设置，表示本次实验限制了适应步数，便于复现与对比
+        batch_size: 若设置，表示本次实验使用的 batch 大小，便于复现与对比
     """
     # 创建输出目录
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    
+
     # 转换为字典格式
     results_dict = {
         'timestamp': datetime.now().isoformat(),
         'max_adapt_steps': max_adapt_steps,
+        'batch_size': batch_size,
         'experiments': [asdict(result) for result in results]
     }
     
@@ -835,6 +884,7 @@ def write_diagnostics_report(
     results: List[ExperimentResult],
     report_path: str,
     num_classes: int = 11,
+    batch_size: Optional[int] = None,
 ) -> None:
     """
     将各配置的预测分布与 per-class 准确率写入单独报告，用于确认模式坍塌。
@@ -844,6 +894,8 @@ def write_diagnostics_report(
     lines.append("=" * 80)
     lines.append("消融实验诊断报告（预测分布与各类别准确率）")
     lines.append("=" * 80)
+    if batch_size is not None:
+        lines.append(f"Batch size: {batch_size}")
     lines.append("")
     for result in sorted(results, key=lambda x: x.config_id):
         if result.diagnostics is None:
@@ -891,29 +943,34 @@ def write_diagnostics_report(
 def generate_comparison_report(
     results: List[ExperimentResult],
     max_adapt_steps: Optional[int] = None,
+    batch_size: Optional[int] = None,
 ) -> str:
     """
     生成对比报告
-    
+
     参数:
         results: 实验结果列表
         max_adapt_steps: 若设置，在报告中注明适应步数限制
-    
+        batch_size: 若设置，在报告中注明 batch 大小
+
     返回:
         报告字符串
     """
     # 按配置ID排序
     results_sorted = sorted(results, key=lambda x: x.config_id)
-    
+
     # 找到Source-Only基线
     baseline_result = next((r for r in results_sorted if r.config_id == 0), None)
     baseline_acc = baseline_result.final_accuracy if baseline_result else 0.0
-    
+
     report_lines = []
     report_lines.append("=" * 80)
     report_lines.append("消融实验结果对比报告")
     report_lines.append("=" * 80)
     report_lines.append("")
+    if batch_size is not None:
+        report_lines.append(f"Batch size: {batch_size}")
+        report_lines.append("")
     if max_adapt_steps is not None:
         report_lines.append(f"适应步数限制: 仅前 {max_adapt_steps} 步做适应，准确率在全量测试集上统计")
         report_lines.append("")
@@ -1013,6 +1070,13 @@ def main():
         metavar='SCALE',
         help='BN 层学习率缩放因子，实际 lr = learning_rate * bn_lr_scale；<1 更保守',
     )
+    parser.add_argument(
+        '--batch_size',
+        type=int,
+        default=16,
+        metavar='B',
+        help='TTA 时每批样本数；1=严格在线流式（梯度噪声大、易坍塌），8/16/32 更稳定、便于公平消融',
+    )
     args = parser.parse_args()
 
     learning_rate = args.learning_rate
@@ -1044,12 +1108,13 @@ def main():
     num_classes = 11  # PU数据集有11个类别
     memory_capacity = 128  # PU数据集使用更大的记忆库容量
     teacher_momentum = 0.999
-    batch_size = 1  # 在线流式处理，batch_size=1
+    batch_size = args.batch_size
 
     if max_adapt_steps is not None:
         print(f"适应步数限制: 仅前 {max_adapt_steps} 步做适应")
     else:
         print("适应步数: 全量适应（对所有 batch 做适应）")
+    print(f"Batch size: {batch_size} (1=在线流式，建议 8/16 做消融)")
     print(f"学习率: {learning_rate}")
     if args.bn_lr_scale != 1.0:
         print(f"BN 学习率缩放: {args.bn_lr_scale} (实际 BN lr = {learning_rate * args.bn_lr_scale})")
@@ -1138,18 +1203,28 @@ def main():
     output_dir = Path('results')
     output_dir.mkdir(exist_ok=True)
     output_path = output_dir / 'ablation_pu.json'
-    save_results(results, str(output_path), max_adapt_steps=max_adapt_steps)
+    save_results(
+        results,
+        str(output_path),
+        max_adapt_steps=max_adapt_steps,
+        batch_size=batch_size,
+    )
 
     # 写入诊断报告（预测分布与 per-class 准确率）
     write_diagnostics_report(
         results,
         str(output_dir / 'ablation_pu_diagnostics.txt'),
         num_classes=num_classes,
+        batch_size=batch_size,
     )
 
     # 生成并打印对比报告
     print()
-    report = generate_comparison_report(results, max_adapt_steps=max_adapt_steps)
+    report = generate_comparison_report(
+        results,
+        max_adapt_steps=max_adapt_steps,
+        batch_size=batch_size,
+    )
     print(report)
     
     # 保存报告到文件

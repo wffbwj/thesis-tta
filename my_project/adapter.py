@@ -141,12 +141,14 @@ class MA_RTA_Adapter(nn.Module):
         use_time_reweighting: bool = True,
         use_diversity_weighting: bool = True,
         warmup_steps: int = 20,
+        clip_grad_norm: Optional[float] = None,
     ):
         super().__init__()
         
         # Student model
         self.model = model
         self.optimizer = optimizer
+        self.clip_grad_norm = clip_grad_norm  # 梯度裁剪，None 表示不裁剪
         
         # Create Teacher model as a copy of Student
         self.teacher_model = self._create_teacher(model)
@@ -355,61 +357,62 @@ class MA_RTA_Adapter(nn.Module):
     
     @torch.no_grad()
     def _compute_diversity_weights(
-        self, 
-        x: torch.Tensor, 
-        memory_data: Optional[torch.Tensor] = None
-    ) -> torch.Tensor:
+        self,
+        x: torch.Tensor,
+        memory_data: Optional[torch.Tensor] = None,
+        entropy: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
-        计算多样性权重 (Diversity Weighting)
-        
-        通过计算当前样本与记忆库样本的余弦相似度，确定样本的多样性权重。
-        相似度越高（冗余），权重越低；相似度越低（新颖），权重越高。
-        
-        公式: diversity_weight = 1.0 - mean(cosine_similarity(x, memory_samples))
-        
+        计算多样性权重 (Diversity Weighting)，支持熵感知以抑制噪声/离群点。
+
+        通过当前样本与记忆库的余弦相似度得到原始多样性权重；若提供 entropy，
+        则用 final_weight = diversity_weight * (1 - entropy_weight) 降低高熵样本权重，
+        避免模型错误适应不确定的“新颖”样本（实为噪声）。
+
+        公式:
+            raw_diversity = 1.0 - mean(cosine_similarity(x, memory_samples))
+            entropy_weight = entropy / max_entropy  # 归一化到 [0,1]
+            final_weight = raw_diversity * (1 - entropy_weight)
+
         参数:
             x: 当前输入样本，形状为 (N, C, L) 或 (N, C)
             memory_data: 记忆库中的样本，形状为 (M, C, L) 或 (M, C)，可选
-        
+            entropy: 每个样本的熵，形状为 (N,)，可选；提供时启用熵感知
+
         返回:
-            多样性权重张量，形状为 (N,)，值在 [0, 1] 范围内
+            (final_weights, raw_weights): 熵感知后的权重与原始多样性权重，
+            形状均为 (N,)，用于后续 stability 置零高风险异常点。
         """
-        # 修复：如果 memory_data 为空或 None，明确返回全 1 张量
         if not self.use_diversity_weighting:
-            return torch.ones(x.size(0), device=x.device, dtype=torch.float32)
-        
+            ones = torch.ones(x.size(0), device=x.device, dtype=torch.float32)
+            return ones, ones
+
         if memory_data is None or len(memory_data) == 0:
-            # 记忆库为空，返回全 1 权重（避免计算错误）
-            return torch.ones(x.size(0), device=x.device, dtype=torch.float32)
-        
-        # 将输入展平为特征向量以便计算相似度
-        # 对于 (N, C, L) 形状，展平为 (N, C*L)
+            ones = torch.ones(x.size(0), device=x.device, dtype=torch.float32)
+            return ones, ones
+
         if x.dim() > 2:
-            x_flat = x.view(x.size(0), -1)  # (N, C*L)
-            memory_flat = memory_data.view(memory_data.size(0), -1)  # (M, C*L)
+            x_flat = x.view(x.size(0), -1)
+            memory_flat = memory_data.view(memory_data.size(0), -1)
         else:
             x_flat = x
             memory_flat = memory_data
-        
-        # 归一化以便计算余弦相似度
-        x_normalized = F.normalize(x_flat, p=2, dim=1)  # (N, D)
-        memory_normalized = F.normalize(memory_flat, p=2, dim=1)  # (M, D)
-        
-        # 计算余弦相似度矩阵: (N, M)
-        # cosine_sim[i, j] = x[i] · memory[j]
-        cosine_sim = torch.mm(x_normalized, memory_normalized.t())  # (N, M)
-        
-        # 对每个当前样本，计算与所有记忆样本的平均相似度
-        mean_similarity = cosine_sim.mean(dim=1)  # (N,)
-        
-        # 多样性权重 = 1.0 - 平均相似度
-        # 相似度越高（越冗余），权重越低；相似度越低（越新颖），权重越高
-        diversity_weights = 1.0 - mean_similarity
-        
-        # 确保权重在 [0, 1] 范围内（理论上应该已经在这个范围内）
-        diversity_weights = torch.clamp(diversity_weights, min=0.0, max=1.0)
-        
-        return diversity_weights
+
+        x_normalized = F.normalize(x_flat, p=2, dim=1)
+        memory_normalized = F.normalize(memory_flat, p=2, dim=1)
+        cosine_sim = torch.mm(x_normalized, memory_normalized.t())
+        mean_similarity = cosine_sim.mean(dim=1)
+
+        raw_diversity_weights = 1.0 - mean_similarity
+        raw_diversity_weights = torch.clamp(raw_diversity_weights, min=0.0, max=1.0)
+
+        if entropy is not None and entropy.numel() == x.size(0):
+            max_entropy = math.log(self.num_classes)
+            entropy_weight = (entropy / (max_entropy + 1e-8)).clamp(0.0, 1.0)
+            final_diversity_weights = raw_diversity_weights * (1.0 - entropy_weight)
+            final_diversity_weights = torch.clamp(final_diversity_weights, min=0.0, max=1.0)
+            return final_diversity_weights, raw_diversity_weights
+        return raw_diversity_weights, raw_diversity_weights
     
     def _compute_time_weights(self, ages: torch.Tensor) -> torch.Tensor:
         """
@@ -554,51 +557,61 @@ class MA_RTA_Adapter(nn.Module):
         # 8.1 计算时间权重
         time_weights = self._compute_time_weights(ages)
         
-        # 8.2 计算多样性权重
+        # 8.2 计算多样性权重（熵感知：高熵样本降权，避免适应噪声）
         # 预热阶段：禁用多样性加权，强制设为 1.0
+        raw_diversity_current = None  # 仅当前批次有，用于 stability 置零
         if is_warmup:
-            # 预热阶段：记忆库为空或不可靠，禁用多样性加权
             diversity_weights = torch.ones(x_mixed.size(0), device=x_mixed.device, dtype=torch.float32)
         else:
-            # 正常阶段：计算多样性权重
-            # 注意：只为当前批次（x）计算多样性权重，记忆库样本的多样性权重设为 1.0
             memory_data, _ = self.memory_bank.get_memory_as_batch()
             if memory_data is not None:
                 memory_data = memory_data.to(x_mixed.device)
-            
-            # 只为当前批次计算多样性权重
+
             current_batch_size = x.size(0)
             if current_batch_size > 0:
-                diversity_weights_current = self._compute_diversity_weights(x, memory_data)
+                # 传入当前批次的熵，得到熵感知的 final 与原始 raw（用于后续高风险置零）
+                diversity_weights_current, raw_diversity_current = self._compute_diversity_weights(
+                    x, memory_data, entropy=entropy
+                )
             else:
                 diversity_weights_current = torch.ones(0, device=x_mixed.device)
-            
-            # 为记忆库样本设置多样性权重为 1.0（它们已经是记忆库的一部分）
+                raw_diversity_current = torch.ones(0, device=x_mixed.device)
+
             memory_batch_size = x_mixed.size(0) - current_batch_size
             if memory_batch_size > 0:
                 diversity_weights_memory = torch.ones(memory_batch_size, device=x_mixed.device)
                 diversity_weights = torch.cat([diversity_weights_current, diversity_weights_memory], dim=0)
             else:
                 diversity_weights = diversity_weights_current
-        
-        # 8.3 组合权重: combined_weight = time_weight * diversity_weight
-        # 修复：为当前批次和记忆库样本分别计算可靠性权重
+
+        # 8.3 组合权重: combined_weight = time_weight * diversity_weight * stability_factor
+        # stability_factor: 若 raw_diversity > 0.8 且 entropy > 0.5*entropy_threshold，视为高风险异常点，权重置 0
         current_batch_size = x.size(0)
         memory_batch_size = x_mixed.size(0) - current_batch_size
-        
+
         if current_batch_size > 0:
-            # 当前批次的可靠性权重
             current_reliability = reliable_mask.float()
-            # 当前批次的组合权重
-            current_combined = time_weights[:current_batch_size] * diversity_weights[:current_batch_size] * current_reliability
+            # 高风险异常点：与记忆库极不相似（raw_diversity 高）且不确定（熵高）→ 不参与更新
+            stability_factor = torch.ones(current_batch_size, device=x_mixed.device, dtype=torch.float32)
+            if raw_diversity_current is not None and raw_diversity_current.numel() == current_batch_size:
+                high_risk = (raw_diversity_current > 0.8) & (entropy > 0.5 * self.entropy_threshold)
+                stability_factor = 1.0 - high_risk.float()
+            current_combined = (
+                time_weights[:current_batch_size]
+                * diversity_weights[:current_batch_size]
+                * current_reliability
+                * stability_factor
+            )
         else:
             current_combined = torch.tensor([], device=x_mixed.device)
-        
+
         if memory_batch_size > 0:
-            # 记忆库样本的可靠性权重设为 1.0（它们已经是可靠样本）
             memory_reliability = torch.ones(memory_batch_size, device=x_mixed.device)
-            # 记忆库样本的组合权重
-            memory_combined = time_weights[current_batch_size:] * diversity_weights[current_batch_size:] * memory_reliability
+            memory_combined = (
+                time_weights[current_batch_size:]
+                * diversity_weights[current_batch_size:]
+                * memory_reliability
+            )
         else:
             memory_combined = torch.tensor([], device=x_mixed.device)
         
@@ -658,8 +671,15 @@ class MA_RTA_Adapter(nn.Module):
         # Step 9: Optimizer Step (Update Student)
         # ============================================================
         self.optimizer.zero_grad()
-        total_loss.backward()
-        self.optimizer.step()
+        if total_loss.requires_grad:
+            total_loss.backward()
+            if self.clip_grad_norm is not None:
+                torch.nn.utils.clip_grad_norm_(
+                    self.model.parameters(),
+                    self.clip_grad_norm,
+                )
+            self.optimizer.step()
+        # 当 total_loss 无梯度时（如 ZeroLoss + warmup 阶段）跳过 backward/step，避免 RuntimeError
         
         # ============================================================
         # Step 10: Teacher Update (EMA) - 修复：传入熵值进行条件更新
@@ -752,6 +772,7 @@ class MA_RTA_Adapter(nn.Module):
             f"  memory={stats['memory_size']}/{stats['memory_capacity']},\n"
             f"  entropy_threshold={self.entropy_threshold:.4f},\n"
             f"  teacher_momentum={self.teacher_momentum},\n"
+            f"  clip_grad_norm={self.clip_grad_norm},\n"
             f"  features=[memory={self.use_memory}, filter={self.use_entropy_filter}, "
             f"aug={self.use_augmentation}, consistency={self.use_consistency}, "
             f"time_weight={self.use_time_reweighting}, diversity_weight={self.use_diversity_weighting}]\n"

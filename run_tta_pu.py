@@ -166,55 +166,53 @@ def evaluate_ma_rta(
     model: nn.Module,
     test_loader: DataLoader,
     device: torch.device,
-    learning_rate: float = 1e-3,
+    learning_rate: float = 1e-4,
     confidence_threshold: float = 0.75,
-    num_epochs: int = 3
 ) -> Tuple[float, List[float]]:
     """
-    Round 2: MA-RTA 测试时适应（多轮适应）
-    
-    使用MA-RTA适配器在目标域数据上进行多轮测试时适应
-    
+    Round 2: MA-RTA 测试时适应（Online TTA，单轮适应）
+
+    在线 TTA 只遍历一次数据，符合 Online Test-Time Adaptation 实验设置。
+    使用较低学习率（默认 1e-4）以减轻灾难性遗忘（Catastrophic Forgetting）。
+
     参数:
         model: 源域模型（将被适配）
         test_loader: 目标域数据加载器
         device: 设备
-        learning_rate: 学习率
+        learning_rate: 学习率（建议 1e-4 或 5e-5，过高易导致灾难性遗忘）
         confidence_threshold: 置信度阈值（用于伪标签筛选）
-        num_epochs: 适应轮数（默认3轮）
-    
+
     返回:
-        Tuple[float, List[float]]: (最终准确率, 每10个batch的准确率列表)
+        Tuple[float, List[float]]: (最终准确率, 单轮每个 batch 的累计准确率列表，用于趋势分析)
     """
     print("=" * 80)
-    print(f"Round 2: MA-RTA (测试时适应 - {num_epochs} 轮)")
+    print("Round 2: MA-RTA (Online TTA - 单轮适应，仅遍历数据一次)")
     print("=" * 80)
     print()
-    
+
     # 重置 BN 统计量（在开始 TTA 前）
     print("重置 RobustBN 统计信息...")
     reset_robust_bn_stats(model)
     print()
-    
+
     # 设置为训练模式（用于TTA）
     model.train()
     model.requires_grad_(True)  # 解冻参数
-    
+
     # 初始化优化器
     optimizer = optim.Adam(model.parameters(), lr=learning_rate)
-    
+
     # 将置信度阈值转换为熵阈值
     num_classes = 11
     max_entropy = math.log(num_classes)
     entropy_threshold = max_entropy * (1 - confidence_threshold) * 0.5
-    
+
     print(f"适配器配置:")
-    print(f"  学习率: {learning_rate}")
-    print(f"  置信度阈值: {confidence_threshold} (提高阈值过滤错误预测)")
+    print(f"  学习率: {learning_rate} (较低学习率以减轻灾难性遗忘)")
+    print(f"  置信度阈值: {confidence_threshold}")
     print(f"  熵阈值: {entropy_threshold:.4f} (自动计算)")
-    print(f"  适应轮数: {num_epochs}")
     print()
-    
+
     # 初始化MA-RTA适配器
     adapter = MA_RTA_Adapter(
         model=model,
@@ -231,111 +229,57 @@ def evaluate_ma_rta(
     adapter = adapter.to(device)
     print("✓ MA-RTA适配器初始化完成")
     print()
-    
-    # 导入softmax用于计算置信度
+
     import torch.nn.functional as F
-    
-    # 多轮适应循环
-    all_accuracies = []  # 记录所有轮次的准确率
+
+    # 单轮适应：只记录这一轮每个 batch 的准确率变化趋势
+    batch_accuracies = []  # 每个 batch 后的累计准确率
     total_samples = 0
     correct_predictions = 0
-    best_accuracy = 0.0  # 记录最佳准确率
-    prev_epoch_acc = 0.0  # 上一轮准确率
-    
-    for epoch in range(num_epochs):
-        print("=" * 80)
-        print(f"Epoch {epoch + 1}/{num_epochs}")
-        print("=" * 80)
-        print()
-        
-        # 动态调整学习率和置信度阈值
-        if epoch > 0:
-            if prev_epoch_acc < best_accuracy:
-                # 准确率下降，降低学习率和置信度阈值
-                for param_group in optimizer.param_groups:
-                    param_group['lr'] *= 0.7
-                # 逐步降低置信度阈值，允许更多样本参与训练
-                current_threshold = confidence_threshold * (1.0 - 0.1 * epoch)
-                current_threshold = max(0.5, current_threshold)  # 最低不低于0.5
-                # 更新适配器的熵阈值
-                max_entropy = math.log(num_classes)
-                entropy_threshold = max_entropy * (1 - current_threshold) * 0.5
-                adapter.entropy_threshold = entropy_threshold
-                print(f"⚠️  上一轮准确率下降，调整策略:")
-                print(f"     学习率: {optimizer.param_groups[0]['lr']:.6f}")
-                print(f"     置信度阈值: {current_threshold:.2f}")
-                print()
-        
-        # 每轮开始时重置统计（但保持模型参数继续训练）
-        epoch_total_samples = 0
-        epoch_correct_predictions = 0
-        epoch_accuracies = []  # 记录当前轮次每10个batch的准确率
-        
-        # 测试时适应循环
-        print("开始测试时适应...")
-        print("-" * 80)
-        
-        for batch_idx, (samples, labels) in enumerate(test_loader, 1):
-            samples = samples.to(device)
-            labels = labels.to(device)
-            
-            # 执行测试时适应并获取预测
-            logits = adapter.adapt_and_predict(samples, return_stats=False)
-            predictions = logits.argmax(dim=1)
-            
-            # 计算置信度统计信息（用于调试）
-            probs = F.softmax(logits, dim=1)
-            max_prob = probs.max(dim=1)[0]  # 每个样本的最大概率
-            avg_max_confidence = max_prob.mean().item()
-            num_above_threshold = (max_prob > confidence_threshold).sum().item()
-            batch_size = samples.size(0)
-            
-            # 更新统计（累计和当前轮次）
-            batch_correct = (predictions == labels).sum().item()
-            correct_predictions += batch_correct
-            total_samples += samples.size(0)
-            epoch_correct_predictions += batch_correct
-            epoch_total_samples += samples.size(0)
-            
-            # 每10个batch记录一次准确率
-            if batch_idx % 10 == 0:
-                # 累计准确率
-                current_acc = 100.0 * correct_predictions / total_samples
-                all_accuracies.append(current_acc)
-                # 当前轮次准确率
-                epoch_acc = 100.0 * epoch_correct_predictions / epoch_total_samples
-                epoch_accuracies.append(epoch_acc)
-                batch_acc = 100.0 * batch_correct / batch_size
-                print(f"  Batch {batch_idx:4d}: 累计准确率 = {current_acc:.2f}% | "
-                      f"Epoch准确率 = {epoch_acc:.2f}% | "
-                      f"Batch准确率 = {batch_acc:.2f}% | "
-                      f"平均最大置信度 = {avg_max_confidence:.4f} | "
-                      f"通过阈值样本数 = {num_above_threshold}/{batch_size}")
-        
-        # 打印当前轮次总结
-        epoch_final_acc = 100.0 * epoch_correct_predictions / epoch_total_samples
-        if epoch_final_acc > best_accuracy:
-            best_accuracy = epoch_final_acc
-        prev_epoch_acc = epoch_final_acc  # 保存当前轮次准确率
-        print()
-        print(f"Epoch {epoch + 1} 完成:")
-        print(f"  当前轮次准确率: {epoch_final_acc:.2f}%")
-        print(f"  累计准确率: {100.0 * correct_predictions / total_samples:.2f}%")
-        print(f"  最佳轮次准确率: {best_accuracy:.2f}%")
-        print()
-    
+
+    print("开始测试时适应（单轮，仅遍历一次）...")
+    print("-" * 80)
+
+    for batch_idx, (samples, labels) in enumerate(test_loader, 1):
+        samples = samples.to(device)
+        labels = labels.to(device)
+
+        logits = adapter.adapt_and_predict(samples, return_stats=False)
+        predictions = logits.argmax(dim=1)
+
+        probs = F.softmax(logits, dim=1)
+        max_prob = probs.max(dim=1)[0]
+        avg_max_confidence = max_prob.mean().item()
+        num_above_threshold = (max_prob > confidence_threshold).sum().item()
+        batch_size = samples.size(0)
+
+        batch_correct = (predictions == labels).sum().item()
+        correct_predictions += batch_correct
+        total_samples += samples.size(0)
+
+        # 每个 batch 记录一次累计准确率（用于趋势分析）
+        current_acc = 100.0 * correct_predictions / total_samples
+        batch_accuracies.append(current_acc)
+
+        if batch_idx % 10 == 0:
+            batch_acc = 100.0 * batch_correct / batch_size
+            print(f"  Batch {batch_idx:4d}: 累计准确率 = {current_acc:.2f}% | "
+                  f"本批准确率 = {batch_acc:.2f}% | "
+                  f"平均最大置信度 = {avg_max_confidence:.4f} | "
+                  f"通过阈值 = {num_above_threshold}/{batch_size}")
+
     final_accuracy = 100.0 * correct_predictions / total_samples
-    
+
+    print()
     print("=" * 80)
-    print("MA-RTA 多轮适应完成")
+    print("MA-RTA 单轮适应完成")
     print("=" * 80)
     print()
     print(f"最终准确率: {final_accuracy:.2f}%")
     print(f"总样本数: {total_samples}")
     print(f"正确预测数: {correct_predictions}")
     print()
-    
-    # 打印适配器统计信息
+
     adapter_stats = adapter.get_statistics()
     print("适配器统计信息:")
     print(f"  总步数: {adapter_stats['step_counter']}")
@@ -345,8 +289,8 @@ def evaluate_ma_rta(
     print(f"  记忆库大小: {adapter_stats['memory_size']}/{adapter_stats['memory_capacity']}")
     print(f"  记忆库利用率: {adapter_stats['memory_utilization']:.2%}")
     print()
-    
-    return final_accuracy, all_accuracies
+
+    return final_accuracy, batch_accuracies
 
 
 def print_accuracy_trend(accuracies: List[float], method_name: str):
@@ -392,8 +336,8 @@ def main():
     print("实验设置:")
     print("  任务: Source (Cond 0: N15_M07_F10) -> Target (Cond 2: N15_M07_F04)")
     print("  模型: ResNet18-1D")
-    print("  对比: Source Only vs MA-RTA (多轮适应)")
-    print("  配置: learning_rate=1e-3, confidence_threshold=0.75, num_epochs=3")
+    print("  对比: Source Only vs MA-RTA (Online TTA，单轮适应)")
+    print("  配置: learning_rate=1e-4, confidence_threshold=0.75, 单轮遍历")
     print()
     
     # ========== 设备配置 ==========
@@ -433,12 +377,13 @@ def main():
     print()
     
     # 创建数据加载器
-    # 注意：对于TTA实验，必须打乱数据以避免模式坍塌（Mode Collapse）
-    # 因为PU数据集是按类别顺序排列的（Ordered Stream）
+    # 当前设置 shuffle=True：模拟 i.i.d. 数据流，避免 PU 按类别顺序排列导致的模式坍塌。
+    # 若研究真实的「非平稳数据流」(Non-stationary Stream)，通常应设 shuffle=False，
+    # 以保留数据的时间顺序、模拟真实的时间相关性。
     test_loader = DataLoader(
         target_dataset,
         batch_size=64,
-        shuffle=True,  # 打乱数据，模拟i.i.d.分布，避免模式坍塌
+        shuffle=True,  # i.i.d. 模拟；非平稳流研究时改为 False
         num_workers=4,
         pin_memory=True if torch.cuda.is_available() else False
     )
@@ -460,9 +405,8 @@ def main():
         model=source_model_tta,
         test_loader=test_loader,
         device=device,
-        learning_rate=5e-4,  # 降低学习率，避免过度适应
-        confidence_threshold=0.75,  # 提高阈值，过滤错误预测
-        num_epochs=3  # 多轮适应
+        learning_rate=1e-4,  # 较低学习率，减轻灾难性遗忘（可选 5e-5）
+        confidence_threshold=0.75,
     )
     
     # ========== 结果对比 ==========
